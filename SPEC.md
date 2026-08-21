@@ -1,0 +1,151 @@
+# LOYAL Spec
+
+Version 0.1. Locked before code. Any deviation must update this file first.
+
+## 1. Problem
+
+LP fees on Uniswap pools are shared pro-rata by active liquidity. This treats a position deposited five minutes ago and a position deposited three months ago as equivalent for fee accounting. Mercenary LPs exploit this: they deposit only when yield spikes, capture fees for hours or days, and withdraw. Long-term LPs — the LPs who actually provide depth across market cycles — earn the same rate as the tourists.
+
+Consequences observed in Uniswap v3 / v4 data:
+- Mercenary rotation destroys pool depth on volatile pairs when incentives dry up
+- Long-tail assets lose LPs first, worsening slippage and driving volume to CEXes
+- No LP has a real economic reason to stay through a drawdown
+
+## 2. Non-goals
+
+- LOYAL is not an IL insurance hook. It does not compensate for price divergence.
+- LOYAL is not a fee-tier hook. Pool fee tier stays whatever the pool creator picked.
+- LOYAL does not require an oracle. Everything is computable from block numbers and pool state.
+- LOYAL does not fight MEV directly. Sustainable Liquidity is the theme match; MEV protection is out of scope for v1.
+
+## 3. Core mechanism
+
+### 3.1 Per-position state
+
+Every LP position, keyed by `keccak256(owner, tickLower, tickUpper, salt)`, tracks:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `depositBlock` | uint64 | Block number of the first (or most recent post-reset) `addLiquidity` |
+| `liquidity` | uint128 | Current liquidity held by this position |
+| `feeGrowthEntry` | uint256 | Cumulative fee-per-weighted-unit at deposit time (accumulator snapshot) |
+| `pendingFees` | uint128 | Accrued but unclaimed loyalty-weighted fees |
+
+### 3.2 Tenure multiplier
+
+```
+BOOST_PERIOD_BLOCKS = 30 days worth of L2 blocks (Unichain: ~1_296_000 at 2s block time)
+MAX_MULT_BPS       = 30_000   // 3.00x
+BASE_MULT_BPS      = 10_000   // 1.00x
+
+blocksSince = currentBlock - depositBlock
+tenureBps   = min(BOOST_PERIOD_BLOCKS, blocksSince) * (MAX_MULT_BPS - BASE_MULT_BPS) / BOOST_PERIOD_BLOCKS
+multiplierBps = BASE_MULT_BPS + tenureBps   // in [10_000, 30_000]
+```
+
+Multiplier at deposit: 1.00x. Multiplier after 15 days: 2.00x. Multiplier at 30 days and after: 3.00x. Multiplier resets to 1.00x on any partial or full removal.
+
+### 3.3 Fee accumulator (weighted)
+
+Standard fee-per-share pattern, but the "share" is `liquidity * multiplier` rather than raw liquidity.
+
+Global state per pool:
+- `weightedLiquidity` — sum of `positionLiquidity * currentMultiplier` across all positions
+- `feeGrowthPerWeightedUnit` — cumulative fee amount divided by `weightedLiquidity`, ever
+
+Per-position:
+- On any interaction that would change the position, snapshot `feeGrowthPerWeightedUnit`, credit `pendingFees += (currentSnapshot - feeGrowthEntry) * liquidity * multiplier / SCALE`, then update `feeGrowthEntry` to current.
+
+### 3.4 Exit slash
+
+```
+MAX_SLASH_BPS = 200   // 2.00%
+tenureFraction = min(1e18, blocksSince * 1e18 / BOOST_PERIOD_BLOCKS)
+slashBps       = MAX_SLASH_BPS * (1e18 - tenureFraction) / 1e18
+```
+
+Slash examples:
+- Exit at day 0: 2.00% slashed
+- Exit at day 15: 1.00% slashed
+- Exit at day 30 or later: 0.00% slashed (free exit)
+
+Slashed liquidity is redirected into the pool's `loyaltyPool` bucket, which distributes to remaining positions on the next swap using the weighted accumulator.
+
+### 3.5 Rebalancing between ranges
+
+If an LP moves liquidity between tick ranges, the previous position closes (triggering slash if under-tenure) and a new position opens with a fresh `depositBlock`. Concentrated LPs are penalized less by making sure that partial moves are treated proportionally, not as a full close.
+
+## 4. Hook lifecycle
+
+| Hook | Action |
+|---|---|
+| `beforeInitialize` | Sanity-check pool config, register pool state |
+| `beforeAddLiquidity` | If new position: record `depositBlock`. If existing: credit pending fees, apply weighted-average of new deposit block |
+| `afterAddLiquidity` | Update pool `weightedLiquidity` |
+| `beforeRemoveLiquidity` | Credit pending fees, apply slash, transfer slashed amount to `loyaltyPool` |
+| `afterRemoveLiquidity` | Update pool `weightedLiquidity` |
+| `afterSwap` | Increment `feeGrowthPerWeightedUnit` by (`feeAmount` / `weightedLiquidity`), plus any pending `loyaltyPool` distributions |
+
+`beforeSwap` and `afterInitialize` are unused in v1.
+
+## 5. Invariants
+
+The Foundry test suite must prove:
+
+1. `sum(positionPendingFees) + loyaltyPool <= totalFeesEarned` at all times
+2. Multiplier for any position is in `[10_000, 30_000]` bps
+3. Slash for a position exiting at `t >= BOOST_PERIOD_BLOCKS` is exactly 0
+4. Slash for a position exiting at `t = 0` is exactly `MAX_SLASH_BPS`
+5. Two positions with identical liquidity and depositBlock earn identical fees regardless of interleaved swaps
+6. A position that never removes accrues fees monotonically
+7. `beforeAddLiquidity` on a new position and then immediate `beforeRemoveLiquidity` in the same block still charges full slash (no gaming)
+
+## 6. Cross-chain reputation (stretch, week 3 only)
+
+A Reactive Smart Contract on Reactive Lasna subscribes to a `LoyaltyMilestone(address lp, uint256 tenureBps)` event emitted by LoyaltyHook when a position crosses tenure thresholds (10%, 50%, 100%). The RSC maintains a global reputation registry keyed by LP address. Sibling `LoyaltyHook` deployments on Base and Arbitrum optionally read this registry via a `getReputationBoost(address lp)` external call, granting a starting multiplier of up to 1.5x instead of 1.0x for high-reputation LPs. Cross-chain LP reputation as a primitive is genuinely new.
+
+Cross-chain is scoped as a stretch feature. Ship single-chain first. Add cross-chain only if the core is fully tested and demo-recorded by end of week 2.
+
+## 7. Attack model
+
+Attacks the hook must defend against:
+
+| Attack | Defense |
+|---|---|
+| Split large position into many small positions to game the multiplier average | Multiplier is per-position; splitting does not help |
+| Deposit + immediate withdraw to farm the slash pool via reentry | `nonReentrant` on every state-changing hook; slash goes to pool bucket not caller |
+| Sandwich-add-around-a-swap to boost weighted denominator briefly | Multiplier starts at 1x for the new liquidity; contribution to `weightedLiquidity` is minimal until tenure accrues |
+| Front-running a slash claim | `loyaltyPool` distributes on the next swap, not on demand; no arbitrary trigger to front-run |
+| Multiplier overflow via long-duration positions | Multiplier is capped at 30_000 bps in the formula |
+
+## 8. Demo
+
+60-second video, on `/compare`:
+- Two LPs, side by side, same $10k deposit
+- LP A deposits and holds for 30 days (simulated by advancing time on testnet)
+- LP B deposits and withdraws every 3 days
+- Same pool, same swap volume applied via a scripted trader
+- Live counter: fee earned per LP per day
+- End state: LP A total fees vs LP B total fees, ratio ~3x
+
+Then click into cross-chain view:
+- LP A's loyalty score visible on Unichain
+- Sync animation: score appears on Base within 15 seconds
+- LP A opens a new position on Base and gets a starting 1.5x multiplier
+
+## 9. Metrics of success
+
+The final submission needs numbers judges can quote:
+
+- Coverage: 90%+ line, 80%+ branch on LoyaltyHook.sol
+- Tests: 40+ unit tests covering all invariants in section 5
+- Deployment: verified on Unichain Sepolia (and Base Sepolia if cross-chain ships)
+- Live demo: two LPs on testnet, real fee accrual visible in real time
+- Reactive: hook.lastMilestone increments observable end-to-end on Lasna if stretch feature ships
+
+## 10. Out of scope for v1
+
+- Governance over parameters (BOOST_PERIOD_BLOCKS, MAX_MULT_BPS, MAX_SLASH_BPS are constants, set once at deploy)
+- Multi-token fee accounting (assumes symmetric fee accounting; extension in v2)
+- Front-end for LP tenure ranking (planned but not blocking submission)
+- Integration with existing LP position NFTs (compatibility layer future work)

@@ -1,0 +1,28 @@
+# Foundry
+contracts/cache/
+contracts/out/
+contracts/broadcast/
+contracts/lib/
+
+# Frontend
+frontend/node_modules/
+frontend/.next/
+frontend/.turbo/
+.vercel
+
+# Environment
+.env
+.env.local
+*.env
+
+# IDE
+.vscode/
+.idea/
+*.swp
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Deployment metadata (keep committed testnet deployments, drop local anvil)
+contracts/deployments/31337.json
