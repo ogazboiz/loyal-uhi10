@@ -1,6 +1,8 @@
 import {Vessels} from "@/components/Vessels";
 import {CurvePlot} from "@/components/CurvePlot";
 import {LiveStats} from "@/components/LiveStats";
+import {VerifyPanel} from "@/components/VerifyPanel";
+import {TenureSlider} from "@/components/TenureSlider";
 import {EXPLORER, LOYALTY_HOOK} from "@/lib/contract";
 
 const REPO = "https://github.com/HACK3R-CRYPTO/loyal-uhi10";
@@ -199,8 +201,11 @@ function Curves() {
                 Two lines you can verify on-chain.
             </h2>
             <div className="mt-10 grid gap-4 lg:grid-cols-[1.1fr_0.9fr]">
-                <div className="card-strong p-6">
-                    <CurvePlot />
+                <div>
+                    <div className="card-strong p-6">
+                        <CurvePlot />
+                    </div>
+                    <TenureSlider />
                 </div>
                 <div className="card-strong flex flex-col p-6">
                     <div className="num mb-3 text-[10px] uppercase tracking-[0.16em] text-[var(--faint)]">
@@ -254,6 +259,9 @@ function AuditStory() {
                         <div className="mt-0.5 text-[12px] text-[var(--muted)]">↳ {fix}</div>
                     </div>
                 ))}
+            </div>
+            <div className="mt-10">
+                <VerifyPanel />
             </div>
             <div className="hairline-gold mt-10" />
             <div className="num mt-4 flex flex-wrap gap-x-8 gap-y-2 text-[11px] text-[var(--faint)]">
