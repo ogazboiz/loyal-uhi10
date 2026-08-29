@@ -1,6 +1,8 @@
 # LOYAL Spec
 
-Version 0.1. Locked before code. Any deviation must update this file first.
+Version 0.2. Locked before code. Any deviation must update this file first.
+
+Changes in 0.2: added sections 3.5 implementation notes and 3.6 (virtual fee custody). Per-position storage gains two implementation fields beyond the 3.1 table: `weightedUnitsLast` (snapshot weight in the pool denominator) and `lastMilestoneBps` (highest tenure milestone emitted).
 
 ## 1. Problem
 
@@ -74,6 +76,25 @@ Slashed liquidity is redirected into the pool's `loyaltyPool` bucket, which dist
 ### 3.5 Rebalancing between ranges
 
 If an LP moves liquidity between tick ranges, the previous position closes (triggering slash if under-tenure) and a new position opens with a fresh `depositBlock`. Concentrated LPs are penalized less by making sure that partial moves are treated proportionally, not as a full close.
+
+Implementation notes (v0.2):
+
+- `weightedLiquidity` uses snapshot weights: a position contributes `liquidity * multiplier(at last touch)` to the denominator, refreshed whenever the position is touched (add, remove, or the permissionless `syncPosition` poke). Fee settlement uses the same snapshot weight that sat in the denominator, which keeps invariant 5.1 exact.
+- Partial exits keep `depositBlock` for the remaining liquidity (the proportional rule above wins over the blanket reset wording in section 3.2). Only a full exit clears the slot and resets tenure.
+
+### 3.6 Fee custody (MVP note)
+
+The MVP does not take custody of swap fees. In v4, a hook only observes swap deltas; taking a cut requires the `afterSwapReturnDelta` permission (skimming) or a donate flow. LOYAL v1 declares neither.
+
+Instead, `afterSwap` runs VIRTUAL fee accounting:
+
+- The notional fee is computed from the swap size and the pool's fee tier: `fee = |amountSpecified| * poolKey.fee / 1_000_000`.
+- That amount, plus any pending `loyaltyPool` balance, is folded into `feeGrowthPerWeightedUnit` (1e18-scaled) as accounting units.
+- Positions accrue `pendingFees` in these units. No tokens sit in the hook, and `pendingFees` is not claimable as tokens in v1.
+
+Slash amounts are the same accounting units: the slash is recorded against the withdrawn liquidity and credited to `loyaltyPool`, but no liquidity is actually confiscated on-chain in the MVP.
+
+What the virtual ledger proves: the tenure-weighted distribution math, the slash-to-loyalty-pool flow, and every invariant in section 5. What it defers: actual settlement. Future work is to add `afterSwapReturnDelta` and skim the fee share into the hook, at which point `pendingFees` becomes claimable and the slash is withheld from the exit delta. The accounting layer does not change; only the custody layer does.
 
 ## 4. Hook lifecycle
 

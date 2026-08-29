@@ -6,11 +6,12 @@ Foundry project for the LOYAL Uniswap v4 hook.
 
 ```
 src/
-  LoyaltyHook.sol           # main hook (skeleton, TODOs to fill on Day 3)
+  LoyaltyHook.sol           # main hook (implemented: full lifecycle + virtual fee accounting)
   libraries/
     TenureMath.sol          # pure math: multiplier, slash, weighted units
 test/
   TenureMath.t.sol          # invariants 2, 3, 4 from SPEC.md §5
+  LoyaltyHook.t.sol         # invariants 1, 5, 6, 7 + §7 attack cases
 script/
   Deploy.s.sol              # CREATE2 deployment with HookMiner
 foundry.toml                # solc 0.8.26, optimizer 200, cancun
@@ -63,12 +64,11 @@ The Deploy script uses CREATE2 via HookMiner so the hook address encodes the per
 
 ## Status
 
-- [x] TenureMath library with 14 unit tests (invariants 2, 3, 4)
-- [x] LoyaltyHook skeleton with locked storage layout + hook lifecycle stubs
+- [x] TenureMath library with 16 unit tests (invariants 2, 3, 4)
+- [x] LoyaltyHook full lifecycle: position tracking, weighted-average deposit block, slash to loyaltyPool, virtual fee accumulator (SPEC §3.6), milestones, `syncPosition` poke
+- [x] LoyaltyHook.t.sol: 25 tests proving invariants 1, 5, 6, 7 plus the §7 attack cases (split-position, same-block add-remove, zero-weightedLiquidity swap)
+- [x] Coverage on LoyaltyHook.sol: 100% lines, 98.6% statements, 91.7% branches (SPEC §9 targets: 90/80)
 - [x] Deploy script with CREATE2 hook mining
-- [ ] Day 3: fill in v4-specific calls inside `_beforeAddLiquidity` etc
-- [ ] Day 4: fee accumulator wiring inside `_afterSwap`
-- [ ] Day 5: attack tests from SPEC §7
 - [ ] Days 6-7: deploy + verify on Unichain Sepolia
 
 See `../ROADMAP.md` for the full 17-day plan.
