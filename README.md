@@ -37,4 +37,25 @@ Start with `SPEC.md` for the math and `ROADMAP.md` for the day-by-day plan.
 
 ## Status
 
-Idea locked. Scaffolding phase. Detailed spec and 17-day roadmap live in this repo. Contracts and frontend land in the first sprint.
+**Contracts complete, adversarially audited, deployed and verified on Unichain Sepolia.**
+
+| | |
+|---|---|
+| LoyaltyHook | [`0x05b1577C4aD8034aFDE629670598ac40f97DCf40`](https://sepolia.uniscan.xyz/address/0x05b1577C4aD8034aFDE629670598ac40f97DCf40#code) (source-verified, CREATE2-mined permission bits) |
+| PoolManager | `0x00B036B58a818B1BC34d502D3fE730Db729e62AC` (Uniswap v4, Unichain Sepolia) |
+| Boost period | 1,296,000 blocks (30 days at 2s block time) |
+| Tests | 49/49 passing: 16 math + 25 lifecycle + 8 audit regressions |
+| Coverage | 98.2% lines · 96.2% statements · 83.9% branches · 100% functions on LoyaltyHook.sol |
+
+The implementation went through a three-lens adversarial audit (state consistency, economic attack, spec conformance) that surfaced 2 high and 4 medium findings. All six are fixed with regression tests:
+
+- Position keys are pool-scoped, killing a cross-pool collision that bricked multi-pool deployments.
+- Exit slash uses a recent-liquidity bucket: capital added within the last 30 days always pays its own slash schedule, closing a JIT-merge bypass that let fresh capital exit slash-free through a mature position. Fees forgive, exits do not.
+- Tenure normalizes at the 30-day cliff before blending, so banked tenure cannot be spent.
+- Slash proceeds distribute through a tenure-gated accumulator: fresh 1x capital gets nothing from the loyalty pool.
+- Dynamic-fee pools accrue no virtual fees (their fee field is a flag, not a tier).
+- Full exits emit `FeesSettled`, making virtual payout-at-exit explicit.
+
+Full audit narrative in the `182ee2c` commit message and SPEC.md v0.3.
+
+Next per ROADMAP.md: v4 PoolManager integration tests, the /compare frontend (two LPs, same deposit, ~3x fee divergence live), and the demo video.

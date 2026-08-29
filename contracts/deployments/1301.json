@@ -1,0 +1,6 @@
+{
+  "chainId": 1301,
+  "hook": "0x05b1577C4aD8034aFDE629670598ac40f97DCf40",
+  "poolManager": "0x00B036B58a818B1BC34d502D3fE730Db729e62AC",
+  "boostPeriodBlocks": 1296000
+}

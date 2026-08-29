@@ -70,6 +70,6 @@ The Deploy script uses CREATE2 via HookMiner so the hook address encodes the per
 - [x] AuditRegression.t.sol: 8 regression tests from the adversarial audit (cross-pool collision, JIT-merge slash bypass, cliff normalization, dynamic-fee inflation, loyalty-pool gating)
 - [x] Coverage on LoyaltyHook.sol: 98.2% lines, 96.2% statements, 83.9% branches, 100% functions (SPEC §9 targets: 90/80)
 - [x] Deploy script with CREATE2 hook mining
-- [ ] Days 6-7: deploy + verify on Unichain Sepolia
+- [x] Deployed + verified on Unichain Sepolia: 0x05b1577C4aD8034aFDE629670598ac40f97DCf40
 
 See `../ROADMAP.md` for the full 17-day plan.
