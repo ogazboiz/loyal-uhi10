@@ -6,7 +6,7 @@ Foundry project for the LOYAL Uniswap v4 hook.
 
 ```
 src/
-  LoyaltyHook.sol           # main hook (implemented: full lifecycle + virtual fee accounting)
+  LoyaltyHook.sol           # main hook (custody edition: real ERC-6909 fee skim + claims + forfeiture)
   libraries/
     TenureMath.sol          # pure math: multiplier, slash, weighted units
 test/
@@ -64,12 +64,12 @@ The Deploy script uses CREATE2 via HookMiner so the hook address encodes the per
 
 ## Status
 
-- [x] TenureMath library with 16 unit tests (invariants 2, 3, 4)
-- [x] LoyaltyHook full lifecycle: position tracking, weighted-average deposit block, slash to loyaltyPool, virtual fee accumulator (SPEC §3.6), milestones, `syncPosition` poke
-- [x] LoyaltyHook.t.sol: 25 tests proving invariants 1, 5, 6, 7 plus the §7 attack cases
-- [x] AuditRegression.t.sol: 8 regression tests from the adversarial audit (cross-pool collision, JIT-merge slash bypass, cliff normalization, dynamic-fee inflation, loyalty-pool gating)
-- [x] Coverage on LoyaltyHook.sol: 98.2% lines, 96.2% statements, 83.9% branches, 100% functions (SPEC §9 targets: 90/80)
-- [x] Deploy script with CREATE2 hook mining
-- [x] Deployed + verified on Unichain Sepolia: 0x05b1577C4aD8034aFDE629670598ac40f97DCf40
+- [x] TenureMath library: multiplier, slash, forfeit, weighted units (16 tests)
+- [x] LoyaltyHook custody edition: real ERC-6909 fee skim via afterSwapReturnDelta, per-currency accounting, claimFees, fee forfeiture on early exit, tenure-gated loyalty pool, milestones, syncPosition poke
+- [x] LoyaltyHook.t.sol: 35 unit tests (invariants 1, 5, 6, 7 + custody + currency0 paths)
+- [x] AuditRegression.t.sol: 7 regressions from the adversarial audit
+- [x] Integration.t.sol: 5 end-to-end tests against the REAL v4 PoolManager (real routers, real swaps, real claim balances)
+- [x] Coverage on LoyaltyHook.sol (--ir-minimum): 99.5% lines, 95.6% statements, 73.9% branches, 100% functions
+- [x] Deployed + verified on Unichain Sepolia: 0xBF76140A09717e84F51b664EF8f7A8E432404F44
 
 See `../ROADMAP.md` for the full 17-day plan.

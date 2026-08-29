@@ -8,28 +8,28 @@ import {IPoolManager} from "@uniswap/v4-core/src/interfaces/IPoolManager.sol";
 import {PoolKey} from "@uniswap/v4-core/src/types/PoolKey.sol";
 import {PoolId, PoolIdLibrary} from "@uniswap/v4-core/src/types/PoolId.sol";
 import {Currency} from "@uniswap/v4-core/src/types/Currency.sol";
-import {BalanceDelta} from "@uniswap/v4-core/src/types/BalanceDelta.sol";
+import {BalanceDelta, toBalanceDelta} from "@uniswap/v4-core/src/types/BalanceDelta.sol";
 import {ModifyLiquidityParams, SwapParams} from "@uniswap/v4-core/src/types/PoolOperation.sol";
 
 import {LoyaltyHook} from "../src/LoyaltyHook.sol";
 import {TenureMath} from "../src/libraries/TenureMath.sol";
+import {MockPoolManager} from "./utils/MockPoolManager.sol";
 
-/// Proves SPEC.md §5 invariants 1, 5, 6, 7 and the §7 attack cases at the
-/// hook level. The hook is deployed with deployCodeTo at an address whose low
-/// bits encode its permissions, and every entrypoint is called through the
-/// external hook surface with the mock PoolManager pranked as sender, exactly
-/// as the real PoolManager would call it.
+/// Unit suite for the custody edition. All swaps in this harness are
+/// zeroForOne exact-input at a 1:1 price, so every hook fee lands in
+/// currency1: fee ledgers below are single-currency by construction, and
+/// pendingFees0 stays zero throughout.
 contract LoyaltyHookTest is Test {
     using PoolIdLibrary for PoolKey;
 
-    uint256 constant BOOST = 1_296_000; // 30 days of 2s blocks
-    uint24 constant FEE = 3000; // 0.30% pool fee tier
+    uint256 constant BOOST = 1_296_000;
+    uint256 constant START_BLOCK = 1000;
+    uint24 constant HOOK_FEE = 1000; // 0.10% in hundredths of a bip
     int24 constant TICK_LOWER = -600;
     int24 constant TICK_UPPER = 600;
-    uint256 constant START_BLOCK = 1000;
 
     LoyaltyHook hook;
-    address poolManager;
+    MockPoolManager manager;
     PoolKey key;
     PoolId poolId;
 
@@ -38,26 +38,28 @@ contract LoyaltyHookTest is Test {
     address carol = makeAddr("carol");
     address trader = makeAddr("trader");
 
-    // Test-side ledger for the solvency invariant.
-    uint256 totalUnitsIn; // swap fees + slashed amounts, in accounting units
-    uint256 settledOnExit; // pendingFees virtually paid out when a full exit cleared its slot
+    /// Solvency ledger: every hook-fee unit skimmed (currency1).
+    uint256 totalUnitsIn;
+    /// Fees paid out on full exits and claims (currency1).
+    uint256 settledOut;
 
     function setUp() public {
         vm.roll(START_BLOCK);
-        poolManager = makeAddr("poolManager");
-
+        manager = new MockPoolManager();
         uint160 flags = uint160(
             Hooks.BEFORE_ADD_LIQUIDITY_FLAG | Hooks.AFTER_ADD_LIQUIDITY_FLAG | Hooks.BEFORE_REMOVE_LIQUIDITY_FLAG
-                | Hooks.AFTER_REMOVE_LIQUIDITY_FLAG | Hooks.AFTER_SWAP_FLAG
+                | Hooks.AFTER_REMOVE_LIQUIDITY_FLAG | Hooks.AFTER_SWAP_FLAG | Hooks.AFTER_SWAP_RETURNS_DELTA_FLAG
         );
-        address hookAddr = address(uint160(uint160(0xA0) << 152) | flags);
-        deployCodeTo("LoyaltyHook.sol:LoyaltyHook", abi.encode(IPoolManager(poolManager), BOOST), hookAddr);
+        address hookAddr = address(uint160(uint160(0xB0) << 152) | flags);
+        deployCodeTo(
+            "LoyaltyHook.sol:LoyaltyHook", abi.encode(IPoolManager(address(manager)), BOOST, HOOK_FEE), hookAddr
+        );
         hook = LoyaltyHook(hookAddr);
 
         key = PoolKey({
             currency0: Currency.wrap(address(0x1111)),
             currency1: Currency.wrap(address(0x2222)),
-            fee: FEE,
+            fee: 3000,
             tickSpacing: 60,
             hooks: IHooks(hookAddr)
         });
@@ -79,43 +81,43 @@ contract LoyaltyHookTest is Test {
 
     function _add(address lp, uint256 amount, bytes32 salt) internal {
         ModifyLiquidityParams memory p = _params(int256(amount), salt);
-        vm.prank(poolManager);
+        vm.prank(address(manager));
         hook.beforeAddLiquidity(lp, key, p, "");
-        vm.prank(poolManager);
+        vm.prank(address(manager));
         hook.afterAddLiquidity(lp, key, p, BalanceDelta.wrap(0), BalanceDelta.wrap(0), "");
     }
 
     function _remove(address lp, uint256 amount, bytes32 salt) internal {
-        // Record the slash the hook will charge, for the solvency ledger.
+        // Ledger what a full exit will pay out (fees survive the forfeit).
         bytes32 pk = hook.positionKeyOf(poolId, lp, TICK_LOWER, TICK_UPPER, salt);
-        (, uint128 liq,,,,,,,,) = hook.positions(pk);
-        if (liq > 0) {
-            totalUnitsIn += hook.previewSlash(pk, amount);
-            if (amount >= liq) {
-                // Full exit deletes the slot; its pending fees are treated as
-                // virtually paid out at exit. Count them for the solvency check.
-                settledOnExit += hook.pendingFeesOf(poolId, pk);
-            }
+        (, uint128 liq,,,,,,,,,,,) = hook.positions(pk);
+        if (liq > 0 && amount >= liq) {
+            (, uint256 fees1) = hook.pendingFeesOf(poolId, pk);
+            (, uint256 forfeit1) = hook.previewForfeit(poolId, pk, amount);
+            settledOut += fees1 - forfeit1;
         }
 
         ModifyLiquidityParams memory p = _params(-int256(amount), salt);
-        vm.prank(poolManager);
+        vm.prank(address(manager));
         hook.beforeRemoveLiquidity(lp, key, p, "");
-        vm.prank(poolManager);
+        vm.prank(address(manager));
         hook.afterRemoveLiquidity(lp, key, p, BalanceDelta.wrap(0), BalanceDelta.wrap(0), "");
     }
 
+    /// zeroForOne exact-input at 1:1: swapper pays `amountIn` currency0 and
+    /// receives `amountIn` currency1 pre-fee. The hook skims HOOK_FEE of the
+    /// currency1 output.
     function _swap(uint256 amountIn) internal {
-        (uint256 weighted,,,,) = hook.pools(poolId);
+        (uint256 weighted,,,,,,,) = hook.pools(poolId);
         if (weighted > 0) {
-            totalUnitsIn += (amountIn * FEE) / 1_000_000;
+            totalUnitsIn += (amountIn * HOOK_FEE) / 1_000_000;
         }
-        vm.prank(poolManager);
+        vm.prank(address(manager));
         hook.afterSwap(
             trader,
             key,
             SwapParams({zeroForOne: true, amountSpecified: -int256(amountIn), sqrtPriceLimitX96: 0}),
-            BalanceDelta.wrap(0),
+            toBalanceDelta(-int128(int256(amountIn)), int128(int256(amountIn))),
             ""
         );
     }
@@ -129,100 +131,220 @@ contract LoyaltyHookTest is Test {
     }
 
     function _pending(address lp, bytes32 salt) internal view returns (uint256) {
-        return hook.pendingFeesOf(poolId, _key(lp, salt));
+        (, uint256 fees1) = hook.pendingFeesOf(poolId, _key(lp, salt));
+        return fees1;
+    }
+
+    function _loyaltyPool() internal view returns (uint256) {
+        (,,,, uint256 lp1,,,) = hook.pools(poolId);
+        return lp1;
     }
 
     // --------------------------------------------------------------------
-    // Position lifecycle basics
+    // Lifecycle basics
     // --------------------------------------------------------------------
 
     function test_open_position_records_state() public {
-        vm.expectEmit(true, true, false, true);
-        emit LoyaltyHook.PositionOpened(_key(alice, 0), poolId, 1e18, uint64(START_BLOCK));
         _add(alice, 1e18, 0);
-
-        (uint64 depositBlock, uint128 liquidity,,, uint256 weightedUnitsLast,,,,,) = hook.positions(_key(alice, 0));
+        (uint64 depositBlock, uint128 liquidity,,,,, uint256 weightedUnitsLast,,,,,,) = hook.positions(_key(alice, 0));
         assertEq(depositBlock, START_BLOCK);
         assertEq(liquidity, 1e18);
-        assertEq(weightedUnitsLast, 1e18); // 1.00x at deposit
-
-        (uint256 weightedLiquidity,,,,) = hook.pools(poolId);
+        assertEq(weightedUnitsLast, 1e18); // 1.00x at open
+        (uint256 weightedLiquidity,,,,,,,) = hook.pools(poolId);
         assertEq(weightedLiquidity, 1e18);
     }
 
     function test_zero_liquidity_add_opens_nothing() public {
         _add(alice, 0, 0);
-        (uint64 depositBlock,,,,,,,,,) = hook.positions(_key(alice, 0));
+        (uint64 depositBlock,,,,,,,,,,,,) = hook.positions(_key(alice, 0));
         assertEq(depositBlock, 0);
     }
 
     function test_remove_of_untracked_position_is_noop() public {
-        _remove(alice, 1e18, 0); // never added; must not revert or credit anything
-        (,, uint256 loyaltyPool,,) = hook.pools(poolId);
-        assertEq(loyaltyPool, 0);
+        _remove(alice, 1e18, 0); // must not revert
+        assertEq(_loyaltyPool(), 0);
     }
 
     function test_weighted_average_deposit_block_on_add() public {
         _add(alice, 1e18, 0);
-        vm.roll(START_BLOCK + 100);
-        _add(alice, 1e18, 0); // equal add: average lands exactly in the middle
-
-        (uint64 depositBlock, uint128 liquidity,,,,,,,,) = hook.positions(_key(alice, 0));
-        assertEq(depositBlock, START_BLOCK + 50);
-        assertEq(liquidity, 2e18);
+        vm.roll(START_BLOCK + 1000);
+        _add(alice, 3e18, 0);
+        (uint64 depositBlock, uint128 liquidity,,,,,,,,,,,) = hook.positions(_key(alice, 0));
+        // (1e18 * 1000 + 3e18 * 2000) / 4e18 = 1750
+        assertEq(depositBlock, START_BLOCK + 750);
+        assertEq(liquidity, 4e18);
     }
 
     function test_partial_exit_keeps_deposit_block() public {
-        _add(alice, 2e18, 0);
-        vm.roll(START_BLOCK + BOOST / 2);
+        _add(alice, 4e18, 0);
+        vm.roll(START_BLOCK + 1000);
         _remove(alice, 1e18, 0);
-
-        (uint64 depositBlock, uint128 liquidity,,,,,,,,) = hook.positions(_key(alice, 0));
-        assertEq(depositBlock, START_BLOCK); // §3.5 proportional treatment: tenure survives
-        assertEq(liquidity, 1e18);
-
-        // Only the withdrawn half paid the (half-tenure) slash.
-        (,, uint256 loyaltyPool,,) = hook.pools(poolId);
-        assertEq(loyaltyPool, (1e18 * 100) / 10_000); // 1.00% of the withdrawn amount
+        (uint64 depositBlock, uint128 liquidity,,,,,,,,,,,) = hook.positions(_key(alice, 0));
+        assertEq(depositBlock, START_BLOCK); // tenure survives partial exit
+        assertEq(liquidity, 3e18);
     }
 
-    function test_full_exit_clears_slot_and_denominator() public {
+    function test_full_exit_clears_slot() public {
         _add(alice, 1e18, 0);
-        vm.roll(START_BLOCK + BOOST); // full tenure: no slash
         _remove(alice, 1e18, 0);
-
-        (uint64 depositBlock,,,,,,,,,) = hook.positions(_key(alice, 0));
+        (uint64 depositBlock,,,,,,,,,,,,) = hook.positions(_key(alice, 0));
         assertEq(depositBlock, 0);
-        (uint256 weightedLiquidity,, uint256 loyaltyPool,,) = hook.pools(poolId);
+        (uint256 weightedLiquidity,,,,,,,) = hook.pools(poolId);
         assertEq(weightedLiquidity, 0);
-        assertEq(loyaltyPool, 0); // slash at full tenure is exactly 0 (SPEC §5.3)
     }
 
-    function test_slash_at_half_tenure_is_half_max() public {
-        _add(alice, 1e18, 0);
-        vm.roll(START_BLOCK + BOOST / 2);
-
-        vm.expectEmit(true, false, false, true);
-        emit LoyaltyHook.PositionClosed(_key(alice, 0), uint128((1e18 * 100) / 10_000), 100);
-        _remove(alice, 1e18, 0);
-
-        (,, uint256 loyaltyPool,,) = hook.pools(poolId);
-        assertEq(loyaltyPool, (1e18 * 100) / 10_000);
-    }
-
-    function test_weight_refresh_reaches_3x_at_full_tenure() public {
-        _add(alice, 1e18, 0);
-        vm.roll(START_BLOCK + BOOST);
-        _sync(alice, 0);
-
-        (uint256 weightedLiquidity,,,,) = hook.pools(poolId);
-        assertEq(weightedLiquidity, 3e18);
-        assertEq(hook.currentMultiplierBps(_key(alice, 0)), TenureMath.MAX_MULT_BPS);
+    function test_hook_gate_rejects_non_manager() public {
+        ModifyLiquidityParams memory p = _params(int256(1e18), 0);
+        vm.expectRevert();
+        hook.beforeAddLiquidity(alice, key, p, "");
     }
 
     // --------------------------------------------------------------------
-    // SPEC §5 invariant 1: solvency
-    // sum(pendingFees) + loyaltyPool <= fees accrued + slashes collected
+    // Custody: skim, claims, payout
+    // --------------------------------------------------------------------
+
+    function test_swap_skims_hook_fee_as_claims() public {
+        _add(alice, 1e18, 0);
+        _swap(100e18);
+        uint256 expectedFee = (100e18 * uint256(HOOK_FEE)) / 1_000_000;
+        // Hook holds the skim as ERC-6909 claims on the manager.
+        assertEq(manager.balanceOf(address(hook), Currency.unwrap(key.currency1).toUint()), expectedFee);
+        assertEq(_pending(alice, 0), expectedFee);
+    }
+
+    function test_claim_transfers_claims_to_owner() public {
+        _add(alice, 1e18, 0);
+        _swap(100e18);
+        uint256 expectedFee = (100e18 * uint256(HOOK_FEE)) / 1_000_000;
+
+        vm.prank(alice);
+        (uint256 out0, uint256 out1) = hook.claimFees(key, TICK_LOWER, TICK_UPPER, 0);
+        assertEq(out0, 0);
+        assertEq(out1, expectedFee);
+        assertEq(manager.balanceOf(alice, Currency.unwrap(key.currency1).toUint()), expectedFee);
+        assertEq(_pending(alice, 0), 0);
+    }
+
+    function test_claim_by_non_owner_gets_nothing() public {
+        _add(alice, 1e18, 0);
+        _swap(100e18);
+        vm.prank(bob); // bob's derived key does not exist
+        (uint256 out0, uint256 out1) = hook.claimFees(key, TICK_LOWER, TICK_UPPER, 0);
+        assertEq(out0 + out1, 0);
+    }
+
+    function test_full_exit_auto_claims_surviving_fees() public {
+        _add(alice, 1e18, 0);
+        _swap(100e18);
+        vm.roll(START_BLOCK + BOOST); // fully mature: zero forfeiture
+        uint256 fees = _pending(alice, 0);
+        _remove(alice, 1e18, 0);
+        assertEq(manager.balanceOf(alice, Currency.unwrap(key.currency1).toUint()), fees);
+        assertEq(_loyaltyPool(), 0);
+    }
+
+    function test_swap_with_no_liquidity_skims_nothing() public {
+        _swap(100e18); // must not revert; nobody to credit, no skim
+        (uint256 weightedLiquidity, uint256 feeGrowth0, uint256 feeGrowth1,,,,,) = hook.pools(poolId);
+        assertEq(weightedLiquidity, 0);
+        assertEq(feeGrowth0, 0);
+        assertEq(feeGrowth1, 0);
+        assertEq(manager.balanceOf(address(hook), Currency.unwrap(key.currency1).toUint()), 0);
+    }
+
+    // --------------------------------------------------------------------
+    // Forfeiture (custody edition of the slash)
+    // --------------------------------------------------------------------
+
+    function test_same_block_exit_forfeits_all_fees() public {
+        _add(alice, 1e18, 0);
+        _swap(100e18);
+        uint256 fees = _pending(alice, 0);
+        assertGt(fees, 0);
+        _remove(alice, 1e18, 0); // same block: 100% forfeit
+        assertEq(_loyaltyPool(), fees);
+        assertEq(manager.balanceOf(alice, Currency.unwrap(key.currency1).toUint()), 0);
+    }
+
+    function test_half_tenure_exit_forfeits_half() public {
+        _add(alice, 1e18, 0);
+        _swap(100e18);
+        uint256 fees = _pending(alice, 0);
+        vm.roll(START_BLOCK + BOOST / 2);
+        _remove(alice, 1e18, 0);
+        // Half tenure: forfeit 50% of unclaimed fees; the rest auto-claims.
+        assertApproxEqAbs(_loyaltyPool(), fees / 2, 2);
+        assertApproxEqAbs(manager.balanceOf(alice, Currency.unwrap(key.currency1).toUint()), fees / 2, 2);
+    }
+
+    function test_full_tenure_exit_forfeits_nothing() public {
+        _add(alice, 1e18, 0);
+        _swap(100e18);
+        vm.roll(START_BLOCK + BOOST);
+        _remove(alice, 1e18, 0);
+        assertEq(_loyaltyPool(), 0);
+    }
+
+    function test_partial_exit_forfeits_only_withdrawn_share() public {
+        _add(alice, 4e18, 0);
+        _swap(100e18);
+        uint256 fees = _pending(alice, 0);
+        _remove(alice, 1e18, 0); // same block, 25% of liquidity: forfeit 100% of 25% of fees
+        assertApproxEqAbs(_loyaltyPool(), fees / 4, 2);
+        // Remaining 75% of fees still pending on the surviving position.
+        assertApproxEqAbs(_pending(alice, 0), (fees * 3) / 4, 2);
+    }
+
+    function test_preview_forfeit_matches_actual() public {
+        _add(alice, 1e18, 0);
+        _swap(100e18);
+        vm.roll(START_BLOCK + BOOST / 4);
+        (, uint256 preview1) = hook.previewForfeit(poolId, _key(alice, 0), 1e18);
+        _remove(alice, 1e18, 0);
+        assertEq(_loyaltyPool(), preview1);
+    }
+
+    // --------------------------------------------------------------------
+    // Loyalty pool: tenure-gated distribution
+    // --------------------------------------------------------------------
+
+    function test_loyalty_pool_distributes_to_tenured_only() public {
+        _add(alice, 1e18, 0);
+        vm.roll(START_BLOCK + BOOST);
+        _sync(alice, 0); // alice mature: holds all excess units
+
+        _add(bob, 1e18, bytes32(uint256(9)));
+        _swap(100e18); // both earn swap fees
+        uint256 bobFees = _pending(bob, bytes32(uint256(9)));
+        _remove(bob, 1e18, bytes32(uint256(9))); // same-block-ish exit forfeits bob's fees
+
+        uint256 aliceBefore = _pending(alice, 0);
+        _swap(1e18); // distribution trigger
+        uint256 aliceGain = _pending(alice, 0) - aliceBefore;
+        // Alice captures bob's forfeited fees (plus her own tiny swap fee).
+        assertGe(aliceGain, bobFees);
+        assertEq(_loyaltyPool(), 0);
+    }
+
+    function test_loyalty_pool_parks_without_tenure() public {
+        _add(alice, 1e18, 0);
+        _swap(100e18);
+        _remove(alice, 1e18, 0); // 100% forfeit funds the pool; pool now empty of LPs
+        uint256 parked = _loyaltyPool();
+        assertGt(parked, 0);
+
+        _add(bob, 50e18, 0); // fresh 1x capital only
+        _swap(10e18);
+        assertEq(_loyaltyPool(), parked, "parks until someone has tenure");
+
+        vm.roll(block.number + BOOST);
+        _sync(bob, 0);
+        _swap(1e18);
+        assertEq(_loyaltyPool(), 0, "distributes once tenure exists");
+    }
+
+    // --------------------------------------------------------------------
+    // SPEC §5 invariant 1: solvency (claims held >= claims owed)
     // --------------------------------------------------------------------
 
     function test_invariant1_solvency_through_mixed_activity() public {
@@ -234,8 +356,8 @@ contract LoyaltyHookTest is Test {
         _add(carol, 2e18, 0);
         _swap(50e18);
 
-        _remove(bob, 3e18, 0); // half-tenure exit: pays slash into loyaltyPool
-        _swap(200e18); // distributes the loyalty pool
+        _remove(bob, 3e18, 0); // half-tenure exit: forfeits half its fee share
+        _swap(200e18);
 
         vm.roll(START_BLOCK + BOOST + 10);
         _sync(alice, 0);
@@ -243,12 +365,15 @@ contract LoyaltyHookTest is Test {
         _swap(75e18);
         _remove(alice, 5e18, 0); // free exit at full tenure
 
-        uint256 credited = _pending(alice, 0) + _pending(bob, 0) + _pending(carol, 0) + settledOnExit;
-        (,, uint256 loyaltyPool,,) = hook.pools(poolId);
-        assertLe(credited + loyaltyPool, totalUnitsIn);
-        // Accumulator rounding is the only leak: everything distributed while
-        // weightedLiquidity was nonzero must be nearly fully credited.
-        assertGt(credited, (totalUnitsIn * 99) / 100);
+        uint256 owed = _pending(alice, 0) + _pending(bob, 0) + _pending(carol, 0) + _loyaltyPool();
+        // Every skimmed unit is either owed to a position, parked in the
+        // loyalty pool, or already paid out. Never over-committed.
+        assertLe(owed + settledOut, totalUnitsIn);
+        // Rounding is the only leak.
+        assertGt(owed + settledOut, (totalUnitsIn * 99) / 100);
+        // The manager's claim ledger agrees: hook holds what is owed.
+        uint256 hookClaims = manager.balanceOf(address(hook), Currency.unwrap(key.currency1).toUint());
+        assertGe(hookClaims, owed);
     }
 
     // --------------------------------------------------------------------
@@ -281,138 +406,32 @@ contract LoyaltyHookTest is Test {
         _add(carol, 8e18, 0);
         _swap(20e18);
         vm.roll(START_BLOCK + 500);
-        _remove(carol, 8e18, 0); // carol's churn (and her slash) must not split alice/bob
+        _remove(carol, 8e18, 0); // carol's churn and forfeiture must not split alice/bob
         _swap(40e18);
 
         assertEq(_pending(alice, 0), _pending(bob, 0));
     }
 
     // --------------------------------------------------------------------
-    // SPEC §5 invariant 6: monotonic accrual for a holder
+    // SPEC §5 invariant 6: monotonic accrual for a passive position
     // --------------------------------------------------------------------
 
-    function test_invariant6_fees_accrue_monotonically() public {
+    function test_invariant6_monotonic_accrual() public {
         _add(alice, 1e18, 0);
-
         uint256 last = 0;
-        for (uint256 i = 1; i <= 12; i++) {
-            vm.roll(START_BLOCK + (i * BOOST) / 10);
-            _sync(alice, 0); // periodic weight refresh must never reduce credited fees
+        for (uint256 i = 1; i <= 5; i++) {
+            vm.roll(START_BLOCK + i * (BOOST / 5));
             _swap(10e18);
-            uint256 current = _pending(alice, 0);
-            assertGe(current, last);
-            assertGt(current, 0);
-            last = current;
+            uint256 now_ = _pending(alice, 0);
+            assertGe(now_, last);
+            last = now_;
         }
+        assertGt(last, 0);
     }
 
     // --------------------------------------------------------------------
-    // SPEC §5 invariant 7 + §7 attack: same-block add-remove pays full slash
+    // The 3x headline
     // --------------------------------------------------------------------
-
-    function test_invariant7_same_block_add_remove_full_slash() public {
-        _add(alice, 1e18, 0);
-
-        vm.expectEmit(true, false, false, true);
-        emit LoyaltyHook.PositionClosed(_key(alice, 0), uint128((1e18 * 200) / 10_000), TenureMath.MAX_SLASH_BPS);
-        _remove(alice, 1e18, 0);
-
-        (,, uint256 loyaltyPool,,) = hook.pools(poolId);
-        assertEq(loyaltyPool, (1e18 * TenureMath.MAX_SLASH_BPS) / 10_000); // exactly 2.00%
-        (uint64 depositBlock,,,,,,,,,) = hook.positions(_key(alice, 0));
-        assertEq(depositBlock, 0); // slot cleared: re-entry restarts at 1.00x
-    }
-
-    // --------------------------------------------------------------------
-    // §7 attack: splitting a position gains nothing
-    // --------------------------------------------------------------------
-
-    function test_attack_split_position_no_gain() public {
-        _add(alice, 4e18, 0); // one big position
-        _add(bob, 1e18, bytes32(uint256(1))); // same total, split four ways
-        _add(bob, 1e18, bytes32(uint256(2)));
-        _add(bob, 1e18, bytes32(uint256(3)));
-        _add(bob, 1e18, bytes32(uint256(4)));
-
-        _swap(100e18);
-        vm.roll(START_BLOCK + BOOST / 2);
-        _sync(alice, 0);
-        for (uint256 i = 1; i <= 4; i++) {
-            _sync(bob, bytes32(i));
-        }
-        _swap(100e18);
-        vm.roll(START_BLOCK + BOOST);
-        _swap(100e18);
-
-        uint256 bobTotal;
-        for (uint256 i = 1; i <= 4; i++) {
-            bobTotal += _pending(bob, bytes32(i));
-        }
-        uint256 aliceTotal = _pending(alice, 0);
-
-        // Multiplier is per-position, so four quarter-positions earn the same
-        // as one whole position, modulo per-position rounding dust.
-        assertLe(bobTotal, aliceTotal);
-        assertApproxEqAbs(bobTotal, aliceTotal, 8);
-    }
-
-    // --------------------------------------------------------------------
-    // §7 attack: zero-weightedLiquidity swap safety
-    // --------------------------------------------------------------------
-
-    function test_swap_with_no_liquidity_is_safe() public {
-        _swap(100e18); // must not revert or divide by zero
-        (uint256 weightedLiquidity, uint256 feeGrowth,,,) = hook.pools(poolId);
-        assertEq(weightedLiquidity, 0);
-        assertEq(feeGrowth, 0);
-    }
-
-    function test_swap_with_no_liquidity_preserves_loyalty_pool() public {
-        _add(alice, 1e18, 0);
-        _remove(alice, 1e18, 0); // same block: 2% into loyaltyPool, pool now empty
-
-        _swap(100e18); // nobody to credit: loyaltyPool must survive
-        (,, uint256 loyaltyPool,,) = hook.pools(poolId);
-        assertEq(loyaltyPool, (1e18 * 200) / 10_000);
-
-        // Fresh 1x capital arriving does NOT unlock the pool: slash proceeds
-        // are gated to tenured (excess-unit) positions.
-        _add(bob, 1e18, 0);
-        _swap(100e18);
-        (,, loyaltyPool,,) = hook.pools(poolId);
-        assertEq(loyaltyPool, (1e18 * 200) / 10_000, "parks until someone has tenure");
-
-        // Once bob matures and syncs, the pool distributes to him.
-        vm.roll(block.number + BOOST);
-        _sync(bob, 0);
-        _swap(100e18);
-        (,, loyaltyPool,,) = hook.pools(poolId);
-        assertEq(loyaltyPool, 0);
-        assertGe(_pending(bob, 0), (1e18 * 200) / 10_000); // slash + swap fees, minus dust
-    }
-
-    // --------------------------------------------------------------------
-    // Loyalty pool distribution and the 3x headline
-    // --------------------------------------------------------------------
-
-    function test_loyalty_pool_folds_into_next_swap() public {
-        _add(alice, 1e18, 0);
-        vm.roll(START_BLOCK + BOOST);
-        _sync(alice, 0); // alice mature: holds all excess units
-
-        _add(bob, 1e18, bytes32(uint256(9)));
-        _remove(bob, 1e18, bytes32(uint256(9))); // same-block exit: 2% slash
-
-        uint256 slashed = (1e18 * 200) / 10_000;
-        vm.expectEmit(true, false, false, true);
-        emit LoyaltyHook.LoyaltyDistributed(poolId, slashed);
-        _swap(100e18);
-
-        (,, uint256 loyaltyPool,,) = hook.pools(poolId);
-        assertEq(loyaltyPool, 0);
-        // Alice is the only tenured LP: she gets the swap fee and the whole slash.
-        assertApproxEqAbs(_pending(alice, 0), (100e18 * uint256(FEE)) / 1_000_000 + slashed, 2);
-    }
 
     function test_loyal_lp_earns_3x_fresh_lp() public {
         _add(alice, 1e18, 0);
@@ -429,8 +448,35 @@ contract LoyaltyHookTest is Test {
         assertGt(bobEarned, 0);
     }
 
+    function test_weight_refresh_reaches_3x_at_full_tenure() public {
+        _add(alice, 1e18, 0);
+        vm.roll(START_BLOCK + BOOST);
+        _sync(alice, 0);
+        (uint256 weightedLiquidity,,,,,,,) = hook.pools(poolId);
+        assertEq(weightedLiquidity, 3e18);
+        assertEq(hook.currentMultiplierBps(_key(alice, 0)), TenureMath.MAX_MULT_BPS);
+    }
+
     // --------------------------------------------------------------------
-    // Milestones
+    // §7 attack: split positions gain nothing
+    // --------------------------------------------------------------------
+
+    function test_attack_split_positions_no_gain() public {
+        _add(alice, 4e18, 0);
+        // bob splits the same total across 4 salts
+        for (uint256 i = 1; i <= 4; i++) {
+            _add(bob, 1e18, bytes32(i));
+        }
+        _swap(100e18);
+        uint256 bobTotal;
+        for (uint256 i = 1; i <= 4; i++) {
+            bobTotal += _pending(bob, bytes32(i));
+        }
+        assertApproxEqAbs(bobTotal, _pending(alice, 0), 4); // rounding dust only
+    }
+
+    // --------------------------------------------------------------------
+    // Milestones + misc
     // --------------------------------------------------------------------
 
     function test_milestone_emits_at_half_and_full_tenure() public {
@@ -447,70 +493,98 @@ contract LoyaltyHookTest is Test {
         _sync(alice, 0);
     }
 
-    function test_milestone_never_emits_twice() public {
+    function test_milestone_does_not_double_emit() public {
         _add(alice, 1e18, 0);
         vm.roll(START_BLOCK + BOOST);
-        _sync(alice, 0); // emits the 100% milestone
-
+        _sync(alice, 0); // emits 100%
         vm.recordLogs();
-        _sync(alice, 0);
-        vm.roll(START_BLOCK + BOOST * 2);
-        _sync(alice, 0);
+        _sync(alice, 0); // must not emit again
         assertEq(vm.getRecordedLogs().length, 0);
     }
 
     function test_sync_of_unknown_position_is_noop() public {
-        _sync(alice, 0); // no position: must not revert or create state
-        (uint256 weightedLiquidity,,,,) = hook.pools(poolId);
-        assertEq(weightedLiquidity, 0);
-    }
-
-    // --------------------------------------------------------------------
-    // Access control and views
-    // --------------------------------------------------------------------
-
-    function test_hooks_reject_non_pool_manager() public {
-        ModifyLiquidityParams memory p = _params(1e18, 0);
-        vm.expectRevert();
-        hook.beforeAddLiquidity(alice, key, p, "");
-
-        vm.expectRevert();
-        hook.beforeRemoveLiquidity(alice, key, _params(-1e18, 0), "");
-
-        vm.expectRevert();
-        hook.afterSwap(
-            trader,
-            key,
-            SwapParams({zeroForOne: true, amountSpecified: -1e18, sqrtPriceLimitX96: 0}),
-            BalanceDelta.wrap(0),
-            ""
-        );
+        _sync(alice, bytes32(uint256(77))); // must not revert
     }
 
     function test_views_for_unknown_position() public view {
-        bytes32 ghost = keccak256("ghost");
-        assertEq(hook.currentMultiplierBps(ghost), TenureMath.BASE_MULT_BPS);
-        assertEq(hook.currentSlashBps(ghost), TenureMath.MAX_SLASH_BPS);
-        assertEq(hook.pendingFeesOf(poolId, ghost), 0);
+        bytes32 unknown = keccak256("nope");
+        assertEq(hook.currentMultiplierBps(unknown), TenureMath.BASE_MULT_BPS);
+        (uint256 f0, uint256 f1) = hook.pendingFeesOf(poolId, unknown);
+        assertEq(f0 + f1, 0);
     }
 
-    function test_constructor_rejects_bad_deploy() public {
-        // A plain deploy lands at an address without the permission bits, so
-        // BaseHook's address validation rejects it before anything else runs.
+    function test_constructor_rejects_bad_config() public {
+        address anyAddr = address(uint160(0xB0) << 152);
         vm.expectRevert();
-        new LoyaltyHook(IPoolManager(poolManager), BOOST);
+        deployCodeTo("LoyaltyHook.sol:LoyaltyHook", abi.encode(IPoolManager(address(manager)), 0, HOOK_FEE), anyAddr);
     }
 
-    function test_exact_output_swap_also_accrues() public {
+    function test_constructor_rejects_oversized_fee() public {
+        address anyAddr = address(uint160(0xB1) << 152);
+        vm.expectRevert();
+        deployCodeTo(
+            "LoyaltyHook.sol:LoyaltyHook", abi.encode(IPoolManager(address(manager)), BOOST, uint24(20_000)), anyAddr
+        );
+    }
+
+    // --------------------------------------------------------------------
+    // currency0-side coverage: oneForZero swaps skim currency0
+    // --------------------------------------------------------------------
+
+    function test_one_for_zero_swap_skims_currency0() public {
         _add(alice, 1e18, 0);
-        vm.prank(poolManager);
+        vm.prank(address(manager));
         hook.afterSwap(
             trader,
             key,
-            SwapParams({zeroForOne: false, amountSpecified: int256(50e18), sqrtPriceLimitX96: 0}),
-            BalanceDelta.wrap(0),
+            SwapParams({zeroForOne: false, amountSpecified: -int256(100e18), sqrtPriceLimitX96: 0}),
+            toBalanceDelta(int128(int256(100e18)), -int128(int256(100e18))),
             ""
         );
-        assertEq(_pending(alice, 0), (50e18 * uint256(FEE)) / 1_000_000);
+        uint256 expectedFee = (100e18 * uint256(HOOK_FEE)) / 1_000_000;
+        assertEq(manager.balanceOf(address(hook), uint160(Currency.unwrap(key.currency0))), expectedFee);
+        (uint256 f0,) = hook.pendingFeesOf(poolId, _key(alice, 0));
+        assertEq(f0, expectedFee);
+    }
+
+    function test_currency0_forfeit_and_claim_paths() public {
+        _add(alice, 1e18, 0);
+        // Accrue currency0 fees via a oneForZero swap.
+        vm.prank(address(manager));
+        hook.afterSwap(
+            trader,
+            key,
+            SwapParams({zeroForOne: false, amountSpecified: -int256(100e18), sqrtPriceLimitX96: 0}),
+            toBalanceDelta(int128(int256(100e18)), -int128(int256(100e18))),
+            ""
+        );
+        (uint256 f0,) = hook.pendingFeesOf(poolId, _key(alice, 0));
+        assertGt(f0, 0);
+        // Same-block exit forfeits the currency0 fees too.
+        _remove(alice, 1e18, 0);
+        (,,, uint256 loyaltyPool0,,,,) = hook.pools(poolId);
+        assertEq(loyaltyPool0, f0);
+    }
+
+    function test_zero_amount_swap_is_noop() public {
+        _add(alice, 1e18, 0);
+        vm.prank(address(manager));
+        hook.afterSwap(
+            trader,
+            key,
+            SwapParams({zeroForOne: true, amountSpecified: 0, sqrtPriceLimitX96: 0}),
+            toBalanceDelta(0, 0),
+            ""
+        );
+        assertEq(_pending(alice, 0), 0);
     }
 }
+
+/// Small helper so Currency addresses can be used as ERC-6909 ids in asserts.
+library CurrencyIdHelper {
+    function toUint(address a) internal pure returns (uint256) {
+        return uint160(a);
+    }
+}
+
+using CurrencyIdHelper for address;

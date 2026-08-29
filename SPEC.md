@@ -1,8 +1,10 @@
 # LOYAL Spec
 
-Version 0.3. Locked before code. Any deviation must update this file first.
+Version 0.4. Locked before code. Any deviation must update this file first.
 
 Changes in 0.2: added sections 3.5 implementation notes and 3.6 (virtual fee custody). Per-position storage gains two implementation fields beyond the 3.1 table: `weightedUnitsLast` (snapshot weight in the pool denominator) and `lastMilestoneBps` (highest tenure milestone emitted).
+
+Changes in 0.4 (custody edition): the hook takes REAL custody. `afterSwap` skims a flat hook fee (`HOOK_FEE_PIPS`, deployed at 10 bps) from every swap's unspecified currency as ERC-6909 claims via `afterSwapReturnDelta` (the pool's own LP fee is untouched and out of scope). Accounting runs per currency (two fee accumulators, two bonus accumulators). The exit slash becomes FEE FORFEITURE: early exits forfeit `forfeitBps` (100% at t=0, linearly to 0% at full tenure, recent-bucket rules unchanged) of the withdrawn share of unclaimed fees; forfeits fund the loyalty pool in real claims. `claimFees` pays the position owner in ERC-6909 claim tokens redeemable 1:1 at the PoolManager; full exits auto-claim. Dynamic-fee pools need no special-casing anymore since `key.fee` is no longer used for accounting. Verified end-to-end against the real v4 PoolManager in test/Integration.t.sol.
 
 Changes in 0.3 (post-audit): position keys are pool-scoped (section 3.1). Exit slash uses a recent-liquidity bucket and tenure normalizes at the cliff before blending (section 3.4b), closing the JIT-merge slash bypass. Slash proceeds distribute through a tenure-gated bonus accumulator (section 3.4c), closing the JIT skim of the loyalty pool. Dynamic-fee pools accrue no virtual fees (section 3.6). Full exits emit `FeesSettled` making virtual payout-at-exit explicit. Storage gains `recentLiquidity`, `recentAddBlock`, `bonusGrowthEntry`, `excessUnitsLast` per position and `excessLiquidity`, `bonusGrowthPerExcessUnit` per pool.
 

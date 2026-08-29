@@ -57,6 +57,22 @@ library TenureMath {
         return (MAX_SLASH_BPS * remaining) / boostPeriodBlocks;
     }
 
+    /// @notice Fee-forfeiture fraction for an early exit, in bps of the
+    ///         withdrawn share of unclaimed fees. 10_000 (100%) at zero
+    ///         tenure, linearly down to 0 at full tenure. Custody edition of
+    ///         the slash: exits forfeit earnings, not principal.
+    function forfeitBps(uint256 depositBlock, uint256 currentBlock, uint256 boostPeriodBlocks)
+        internal
+        pure
+        returns (uint256)
+    {
+        if (currentBlock <= depositBlock) return 10_000;
+        if (boostPeriodBlocks == 0) return 0;
+        uint256 elapsed = currentBlock - depositBlock;
+        if (elapsed >= boostPeriodBlocks) return 0;
+        return (10_000 * (boostPeriodBlocks - elapsed)) / boostPeriodBlocks;
+    }
+
     /// @notice Convenience: given a raw liquidity amount and a slash bps,
     ///         return (userAmount, slashAmount) where user + slash == amount.
     function applySlash(uint256 amount, uint256 slashBpsValue) internal pure returns (uint256 userAmount, uint256 slashAmount) {
