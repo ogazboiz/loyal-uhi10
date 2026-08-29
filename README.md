@@ -5,6 +5,8 @@
 LOYAL turns LP tenure into yield. Every position earns a fee-share multiplier that scales from 1x at deposit to 3x after 30 days of continuous liquidity, resetting to 1x on any removal. Mercenary capital earns baseline. Loyal LPs earn triple. An early-exit slash routes a fraction of the departing position into the loyalty pool, turning mercenary behavior into a positive-sum event for LPs who stay.
 
 > UHI10 Hookathon submission. Track: *Sustainable Liquidity and MEV Protection*. Sponsor track: *Reactive Network* (cross-chain LP reputation).
+>
+> **Live: https://loyal-uhi10.vercel.app** — the vessels simulation runs the deployed hook's exact math.
 
 ## Why LOYAL
 
@@ -30,7 +32,7 @@ Each LP position gets a `depositBlock` recorded in `beforeAddLiquidity`. A tenur
 ├── SPEC.md           # detailed hook mechanism, math, invariants
 ├── ROADMAP.md        # 17-day build plan Aug 17 -> Sep 3
 ├── contracts/        # Foundry project (LoyaltyHook.sol + tests + scripts)
-└── frontend/         # Next.js 16 dashboard (planned)
+└── frontend/         # Next.js 16 landing + vessels simulation (live)
 ```
 
 Start with `SPEC.md` for the math and `ROADMAP.md` for the day-by-day plan.
