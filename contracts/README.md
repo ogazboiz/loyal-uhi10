@@ -66,8 +66,9 @@ The Deploy script uses CREATE2 via HookMiner so the hook address encodes the per
 
 - [x] TenureMath library with 16 unit tests (invariants 2, 3, 4)
 - [x] LoyaltyHook full lifecycle: position tracking, weighted-average deposit block, slash to loyaltyPool, virtual fee accumulator (SPEC §3.6), milestones, `syncPosition` poke
-- [x] LoyaltyHook.t.sol: 25 tests proving invariants 1, 5, 6, 7 plus the §7 attack cases (split-position, same-block add-remove, zero-weightedLiquidity swap)
-- [x] Coverage on LoyaltyHook.sol: 100% lines, 98.6% statements, 91.7% branches (SPEC §9 targets: 90/80)
+- [x] LoyaltyHook.t.sol: 25 tests proving invariants 1, 5, 6, 7 plus the §7 attack cases
+- [x] AuditRegression.t.sol: 8 regression tests from the adversarial audit (cross-pool collision, JIT-merge slash bypass, cliff normalization, dynamic-fee inflation, loyalty-pool gating)
+- [x] Coverage on LoyaltyHook.sol: 98.2% lines, 96.2% statements, 83.9% branches, 100% functions (SPEC §9 targets: 90/80)
 - [x] Deploy script with CREATE2 hook mining
 - [ ] Days 6-7: deploy + verify on Unichain Sepolia
 

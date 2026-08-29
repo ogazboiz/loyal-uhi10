@@ -8,6 +8,7 @@ import {PoolKey} from "@uniswap/v4-core/src/types/PoolKey.sol";
 import {PoolId, PoolIdLibrary} from "@uniswap/v4-core/src/types/PoolId.sol";
 import {BalanceDelta} from "@uniswap/v4-core/src/types/BalanceDelta.sol";
 import {ModifyLiquidityParams, SwapParams} from "@uniswap/v4-core/src/types/PoolOperation.sol";
+import {LPFeeLibrary} from "@uniswap/v4-core/src/libraries/LPFeeLibrary.sol";
 import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
 import {SafeCast} from "@openzeppelin/contracts/utils/math/SafeCast.sol";
 
@@ -55,18 +56,35 @@ import {TenureMath} from "./libraries/TenureMath.sol";
 ///
 ///      6. `sender` in the liquidity hooks is the PoolManager caller (usually
 ///         a position router), matching how v4 periphery salts positions.
-///         The position key is keccak256(sender, tickLower, tickUpper, salt)
-///         per SPEC §3.1. Keys are global, not per-pool; one router position
-///         per (range, salt) is assumed for the MVP.
+///         The position key is keccak256(poolId, sender, tickLower, tickUpper,
+///         salt): pool-scoped, so identical tuples on two pools sharing this
+///         hook stay independent (audit fix).
 ///
 ///      7. LoyaltyMilestone emits at settlement touchpoints when a position
 ///         crosses 50% and 100% tenure. Only the highest newly-crossed
 ///         milestone emits, tracked in `lastMilestoneBps` so nothing emits
 ///         twice. Anyone can trigger a check for a passive LP via
 ///         `syncPosition`, which also refreshes the snapshot weight.
+///
+///      8. FEES FORGIVE, EXITS DON'T. The fee multiplier uses the blended
+///         depositBlock (generous: top-ups inherit diluted tenure, normalized
+///         to the 30-day cliff so banked tenure cannot be spent). The exit
+///         slash uses a RECENT BUCKET: all liquidity added within the last
+///         BOOST window pays the newest add's slash schedule; only the
+///         matured core exits free. This kills the JIT-merge slash bypass
+///         while leaving loyal top-ups their earned core (audit fix).
+///
+///      9. Slash proceeds are gated to tenure. The loyalty pool distributes
+///         through a second accumulator over EXCESS units (weight above
+///         1.00x), so fresh 1x capital gets nothing from slashes and the
+///         pool parks until someone has tenure (audit fix).
+///
+///     10. Dynamic-fee pools accrue no virtual swap fees: their key.fee is a
+///         flag, not a tier (audit fix).
 contract LoyaltyHook is BaseHook, ReentrancyGuard {
     using PoolIdLibrary for PoolKey;
     using SafeCast for uint256;
+    using LPFeeLibrary for uint24;
 
     // --------------------------------------------------------------------
     // Immutable config
@@ -83,21 +101,27 @@ contract LoyaltyHook is BaseHook, ReentrancyGuard {
     // Types
     // --------------------------------------------------------------------
 
-    /// @notice Per-position state (SPEC §3.1).
+    /// @notice Per-position state (SPEC §3.1, extended in v0.3).
     struct Position {
-        uint64 depositBlock;        // Block of first (or post-reset) addLiquidity
+        uint64 depositBlock;        // Blended tenure block (drives the FEE multiplier)
         uint128 liquidity;          // Current liquidity held
         uint256 feeGrowthEntry;     // Cumulative fee-per-weighted-unit at last touch
         uint128 pendingFees;        // Accrued but unclaimed loyalty-weighted fees
         uint256 weightedUnitsLast;  // Snapshot weight currently in the pool denominator
         uint32 lastMilestoneBps;    // Highest tenure milestone emitted (0, 5000, 10000)
+        uint128 recentLiquidity;    // Liquidity added within the last BOOST window (drives the SLASH)
+        uint64 recentAddBlock;      // Clock of the newest add in the recent bucket
+        uint256 bonusGrowthEntry;   // Snapshot of bonusGrowthPerExcessUnit at last touch
+        uint256 excessUnitsLast;    // Snapshot of (weightedUnitsLast - liquidity) in the pool excess denominator
     }
 
     /// @notice Per-pool aggregate state.
     struct PoolState {
         uint256 weightedLiquidity;          // sum(positionLiquidity * multiplier) at snapshot
         uint256 feeGrowthPerWeightedUnit;   // cumulative fee / weightedLiquidity, ever (1e18-scaled)
-        uint256 loyaltyPool;                // slashed units awaiting distribution to stayers
+        uint256 loyaltyPool;                // slashed units awaiting distribution to tenured stayers
+        uint256 excessLiquidity;            // sum(weightedUnitsLast - liquidity): tenure-bonus denominator
+        uint256 bonusGrowthPerExcessUnit;   // cumulative loyaltyPool distributions / excessLiquidity (1e18-scaled)
     }
 
     // --------------------------------------------------------------------
@@ -105,7 +129,7 @@ contract LoyaltyHook is BaseHook, ReentrancyGuard {
     // --------------------------------------------------------------------
 
     /// @notice positionKey => state.
-    ///         positionKey = keccak256(owner, tickLower, tickUpper, salt).
+    ///         positionKey = keccak256(poolId, owner, tickLower, tickUpper, salt).
     mapping(bytes32 => Position) public positions;
 
     /// @notice PoolId => aggregate state.
@@ -118,6 +142,7 @@ contract LoyaltyHook is BaseHook, ReentrancyGuard {
     event PositionOpened(bytes32 indexed positionKey, PoolId indexed poolId, uint128 liquidity, uint64 depositBlock);
     event PositionResized(bytes32 indexed positionKey, uint128 newLiquidity, uint64 newDepositBlock);
     event PositionClosed(bytes32 indexed positionKey, uint128 slashedAmount, uint256 slashBps);
+    event FeesSettled(bytes32 indexed positionKey, uint256 units);
     event FeesAccrued(PoolId indexed poolId, uint256 amount, uint256 weightedLiquidity);
     event LoyaltyDistributed(PoolId indexed poolId, uint256 amount);
     event LoyaltyMilestone(address indexed lp, PoolId indexed poolId, uint256 multiplierBps);
@@ -166,13 +191,16 @@ contract LoyaltyHook is BaseHook, ReentrancyGuard {
     // Views
     // --------------------------------------------------------------------
 
-    /// @notice Compute the position key exactly as the hooks do.
-    function positionKeyOf(address owner, int24 tickLower, int24 tickUpper, bytes32 salt)
+    /// @notice Compute the position key exactly as the hooks do. Scoped by
+    ///         pool so identical (owner, range, salt) tuples on two pools
+    ///         sharing this hook stay independent (audit fix: cross-pool
+    ///         collision).
+    function positionKeyOf(PoolId poolId, address owner, int24 tickLower, int24 tickUpper, bytes32 salt)
         public
         pure
         returns (bytes32)
     {
-        return keccak256(abi.encode(owner, tickLower, tickUpper, salt));
+        return keccak256(abi.encode(poolId, owner, tickLower, tickUpper, salt));
     }
 
     /// @notice Current tenure multiplier for a position, in bps.
@@ -182,19 +210,47 @@ contract LoyaltyHook is BaseHook, ReentrancyGuard {
         return TenureMath.multiplierBps(p.depositBlock, block.number, BOOST_PERIOD_BLOCKS);
     }
 
-    /// @notice Slash bps a position would pay if it exited right now.
+    /// @notice Slash bps the position's CORE (matured-blend) tranche would pay
+    ///         if it exited right now. The recent bucket pays its own schedule;
+    ///         use previewSlash for the exact amount on a given withdrawal.
     function currentSlashBps(bytes32 positionKey) external view returns (uint256) {
         Position memory p = positions[positionKey];
         if (p.depositBlock == 0) return TenureMath.MAX_SLASH_BPS;
         return TenureMath.slashBps(p.depositBlock, block.number, BOOST_PERIOD_BLOCKS);
     }
 
-    /// @notice Settled plus unsettled pending fees for a position, in accounting units.
+    /// @notice Exact slash a withdrawal of `removeLiq` would pay right now,
+    ///         split across the recent bucket (newest-add clock) and the core
+    ///         (blended clock). Mirrors _beforeRemoveLiquidity (audit fix:
+    ///         JIT merge slash bypass).
+    function previewSlash(bytes32 positionKey, uint256 removeLiq) external view returns (uint256 slashAmount) {
+        Position memory p = positions[positionKey];
+        if (p.depositBlock == 0) {
+            (, slashAmount) = TenureMath.applySlash(removeLiq, TenureMath.MAX_SLASH_BPS);
+            return slashAmount;
+        }
+        if (removeLiq > p.liquidity) removeLiq = p.liquidity;
+        uint256 recent = p.recentLiquidity;
+        if (recent > 0 && block.number - p.recentAddBlock >= BOOST_PERIOD_BLOCKS) recent = 0;
+        uint256 fromRecent = removeLiq < recent ? removeLiq : recent;
+        uint256 fromCore = removeLiq - fromRecent;
+        (, uint256 s1) =
+            TenureMath.applySlash(fromRecent, TenureMath.slashBps(p.recentAddBlock, block.number, BOOST_PERIOD_BLOCKS));
+        (, uint256 s2) =
+            TenureMath.applySlash(fromCore, TenureMath.slashBps(p.depositBlock, block.number, BOOST_PERIOD_BLOCKS));
+        return s1 + s2;
+    }
+
+    /// @notice Settled plus unsettled pending fees for a position, in
+    ///         accounting units. Covers both streams: the swap-fee accumulator
+    ///         (all weighted units) and the tenure-bonus accumulator (excess
+    ///         units only, fed by slash proceeds).
     function pendingFeesOf(PoolId poolId, bytes32 positionKey) external view returns (uint256) {
         Position memory p = positions[positionKey];
         PoolState memory pool = pools[poolId];
         uint256 unsettled = ((pool.feeGrowthPerWeightedUnit - p.feeGrowthEntry) * p.weightedUnitsLast) / SCALE;
-        return uint256(p.pendingFees) + unsettled;
+        uint256 bonusUnsettled = ((pool.bonusGrowthPerExcessUnit - p.bonusGrowthEntry) * p.excessUnitsLast) / SCALE;
+        return uint256(p.pendingFees) + unsettled + bonusUnsettled;
     }
 
     // --------------------------------------------------------------------
@@ -211,10 +267,10 @@ contract LoyaltyHook is BaseHook, ReentrancyGuard {
         external
         nonReentrant
     {
-        bytes32 positionKey = positionKeyOf(owner, tickLower, tickUpper, salt);
+        PoolId poolId = key.toId();
+        bytes32 positionKey = positionKeyOf(poolId, owner, tickLower, tickUpper, salt);
         Position storage p = positions[positionKey];
         if (p.depositBlock == 0) return; // nothing to sync
-        PoolId poolId = key.toId();
         PoolState storage pool = pools[poolId];
         _settle(pool, p);
         _refreshWeight(pool, p);
@@ -234,8 +290,8 @@ contract LoyaltyHook is BaseHook, ReentrancyGuard {
         ModifyLiquidityParams calldata params,
         bytes calldata /* hookData */
     ) internal override nonReentrant returns (bytes4) {
-        bytes32 positionKey = positionKeyOf(sender, params.tickLower, params.tickUpper, params.salt);
         PoolId poolId = key.toId();
+        bytes32 positionKey = positionKeyOf(poolId, sender, params.tickLower, params.tickUpper, params.salt);
         PoolState storage pool = pools[poolId];
         Position storage p = positions[positionKey];
 
@@ -247,7 +303,11 @@ contract LoyaltyHook is BaseHook, ReentrancyGuard {
             p.depositBlock = uint64(block.number);
             p.liquidity = addLiq;
             p.feeGrowthEntry = pool.feeGrowthPerWeightedUnit;
+            p.bonusGrowthEntry = pool.bonusGrowthPerExcessUnit;
             p.weightedUnitsLast = TenureMath.weightedUnits(addLiq, TenureMath.BASE_MULT_BPS);
+            // Fresh liquidity opens with zero excess (1.00x) and a full recent bucket.
+            p.recentLiquidity = addLiq;
+            p.recentAddBlock = uint64(block.number);
             pool.weightedLiquidity += p.weightedUnitsLast;
             emit PositionOpened(positionKey, poolId, addLiq, uint64(block.number));
         } else {
@@ -255,17 +315,34 @@ contract LoyaltyHook is BaseHook, ReentrancyGuard {
             _settle(pool, p);
             _checkMilestone(sender, poolId, p);
             if (addLiq > 0) {
+                _matureRecentBucket(p);
+                // Normalize banked tenure to the cliff before blending: tenure
+                // beyond BOOST_PERIOD_BLOCKS is worth exactly the cliff, so an
+                // over-mature position cannot spend the excess diluting fresh
+                // capital's tenure (audit fix: JIT merge).
+                uint64 baseBlock = p.depositBlock;
+                if (block.number > BOOST_PERIOD_BLOCKS) {
+                    uint64 floorBlock = uint64(block.number - BOOST_PERIOD_BLOCKS);
+                    if (baseBlock < floorBlock) baseBlock = floorBlock;
+                }
                 // Liquidity-weighted average of the deposit block (SPEC §4):
-                // tenure dilutes in proportion to the incoming capital.
+                // FEE tenure dilutes in proportion to the incoming capital.
                 uint256 oldLiq = p.liquidity;
                 uint256 newTotal = oldLiq + addLiq;
                 // casting to uint64 is safe: the average of two block numbers
                 // is itself a valid block number and block numbers fit uint64
                 // forge-lint: disable-next-line(unsafe-typecast)
                 uint64 newDepositBlock =
-                    uint64((oldLiq * uint256(p.depositBlock) + uint256(addLiq) * block.number) / newTotal);
+                    uint64((oldLiq * uint256(baseBlock) + uint256(addLiq) * block.number) / newTotal);
                 p.depositBlock = newDepositBlock;
                 p.liquidity = newTotal.toUint128();
+                // SLASH clock: everything added within the last BOOST window
+                // shares the newest add's schedule. Conservative by design;
+                // the matured core is unaffected (audit fix: JIT merge).
+                uint256 newRecent = uint256(p.recentLiquidity) + addLiq;
+                if (newRecent > newTotal) newRecent = newTotal;
+                p.recentLiquidity = newRecent.toUint128();
+                p.recentAddBlock = uint64(block.number);
                 emit PositionResized(positionKey, p.liquidity, newDepositBlock);
             }
             _refreshWeight(pool, p);
@@ -295,32 +372,48 @@ contract LoyaltyHook is BaseHook, ReentrancyGuard {
         ModifyLiquidityParams calldata params,
         bytes calldata /* hookData */
     ) internal override nonReentrant returns (bytes4) {
-        bytes32 positionKey = positionKeyOf(sender, params.tickLower, params.tickUpper, params.salt);
+        PoolId poolId = key.toId();
+        bytes32 positionKey = positionKeyOf(poolId, sender, params.tickLower, params.tickUpper, params.salt);
         Position storage p = positions[positionKey];
         if (p.depositBlock == 0) return this.beforeRemoveLiquidity.selector; // untracked, nothing to do
 
-        PoolId poolId = key.toId();
         PoolState storage pool = pools[poolId];
 
         // 1. Settle pending fees at the snapshot weight that earned them.
         _settle(pool, p);
         _checkMilestone(sender, poolId, p);
 
-        // 2. Slash the withdrawn portion based on tenure.
+        // 2. Slash the withdrawn portion. Recent bucket pays on the newest
+        //    add's clock; only the matured core uses the blended clock
+        //    (audit fix: JIT merge slash bypass).
         uint256 removeLiq = params.liquidityDelta < 0 ? uint256(-params.liquidityDelta) : 0;
         if (removeLiq > p.liquidity) removeLiq = p.liquidity;
-        uint256 slashBpsNow = TenureMath.slashBps(p.depositBlock, block.number, BOOST_PERIOD_BLOCKS);
-        (, uint256 slashAmount) = TenureMath.applySlash(removeLiq, slashBpsNow);
+        _matureRecentBucket(p);
+        uint256 fromRecent = removeLiq < p.recentLiquidity ? removeLiq : p.recentLiquidity;
+        uint256 fromCore = removeLiq - fromRecent;
+        (, uint256 slashRecent) = TenureMath.applySlash(
+            fromRecent, TenureMath.slashBps(p.recentAddBlock, block.number, BOOST_PERIOD_BLOCKS)
+        );
+        (, uint256 slashCore) = TenureMath.applySlash(
+            fromCore, TenureMath.slashBps(p.depositBlock, block.number, BOOST_PERIOD_BLOCKS)
+        );
+        uint256 slashAmount = slashRecent + slashCore;
         if (slashAmount > 0) {
             pool.loyaltyPool += slashAmount;
         }
-        emit PositionClosed(positionKey, slashAmount.toUint128(), slashBpsNow);
+        p.recentLiquidity -= fromRecent.toUint128();
+        uint256 effectiveBps = removeLiq > 0 ? (slashAmount * 10_000) / removeLiq : 0;
+        emit PositionClosed(positionKey, slashAmount.toUint128(), effectiveBps);
 
         // 3. Full exit clears the slot; partial exit keeps depositBlock for the
         //    remaining liquidity (design decision 3: SPEC §3.5 proportional
-        //    treatment wins over §3.2's blanket reset).
+        //    treatment wins over §3.2's blanket reset). In virtual accounting
+        //    a full exit settles the position's ledger: FeesSettled makes the
+        //    payout-at-exit explicit before the slot clears (audit fix).
         if (removeLiq == p.liquidity) {
             pool.weightedLiquidity -= p.weightedUnitsLast;
+            pool.excessLiquidity -= p.excessUnitsLast;
+            emit FeesSettled(positionKey, p.pendingFees);
             delete positions[positionKey];
         } else {
             p.liquidity -= removeLiq.toUint128();
@@ -357,30 +450,31 @@ contract LoyaltyHook is BaseHook, ReentrancyGuard {
         PoolId poolId = key.toId();
         PoolState storage pool = pools[poolId];
 
-        // Guard: with no weighted liquidity there is nobody to credit. Skip
-        // accrual entirely and keep loyaltyPool intact for future LPs.
-        if (pool.weightedLiquidity == 0) {
-            return (this.afterSwap.selector, 0);
-        }
+        // Dynamic-fee pools carry a flag bit, not a fee tier; treating the
+        // flag as a tier inflates virtual fees ~8389x (audit fix). Such pools
+        // accrue no virtual swap fees in the MVP.
+        uint256 feeTier = key.fee.isDynamicFee() ? 0 : key.fee;
 
-        // Notional swap size. amountSpecified is negative for exact-input.
-        uint256 notional =
-            params.amountSpecified < 0 ? uint256(-params.amountSpecified) : uint256(params.amountSpecified);
-        uint256 feeAmount = (notional * key.fee) / 1_000_000; // fee tier is in hundredths of a bip
-
-        uint256 distribution = feeAmount;
-        uint256 loyaltyAmount = pool.loyaltyPool;
-        if (loyaltyAmount > 0) {
-            distribution += loyaltyAmount;
-            pool.loyaltyPool = 0;
-        }
-
-        if (distribution > 0) {
-            pool.feeGrowthPerWeightedUnit += (distribution * SCALE) / pool.weightedLiquidity;
-            emit FeesAccrued(poolId, feeAmount, pool.weightedLiquidity);
-            if (loyaltyAmount > 0) {
-                emit LoyaltyDistributed(poolId, loyaltyAmount);
+        // Swap fees distribute over ALL weighted units.
+        if (feeTier > 0 && pool.weightedLiquidity > 0) {
+            // Notional swap size. amountSpecified is negative for exact-input.
+            uint256 notional =
+                params.amountSpecified < 0 ? uint256(-params.amountSpecified) : uint256(params.amountSpecified);
+            uint256 feeAmount = (notional * feeTier) / 1_000_000; // fee tier is in hundredths of a bip
+            if (feeAmount > 0) {
+                pool.feeGrowthPerWeightedUnit += (feeAmount * SCALE) / pool.weightedLiquidity;
+                emit FeesAccrued(poolId, feeAmount, pool.weightedLiquidity);
             }
+        }
+
+        // Slash proceeds distribute ONLY over excess-above-base units, so
+        // 1.00x mercenary capital gets nothing from the loyalty pool
+        // (audit fix: JIT skim). If nobody has tenure yet, the pool parks.
+        uint256 loyaltyAmount = pool.loyaltyPool;
+        if (loyaltyAmount > 0 && pool.excessLiquidity > 0) {
+            pool.loyaltyPool = 0;
+            pool.bonusGrowthPerExcessUnit += (loyaltyAmount * SCALE) / pool.excessLiquidity;
+            emit LoyaltyDistributed(poolId, loyaltyAmount);
         }
 
         return (this.afterSwap.selector, 0);
@@ -390,24 +484,42 @@ contract LoyaltyHook is BaseHook, ReentrancyGuard {
     // Internal accounting
     // --------------------------------------------------------------------
 
-    /// @dev Credit accrued fees to the position at its SNAPSHOT weight, which
-    ///      is the weight that sat in the pool denominator while the fees
-    ///      accrued (design decision 2). Then re-anchor the entry snapshot.
+    /// @dev Credit accrued fees to the position at its SNAPSHOT weights, which
+    ///      are the weights that sat in the pool denominators while the fees
+    ///      accrued (design decision 2). Then re-anchor both entry snapshots.
     function _settle(PoolState storage pool, Position storage p) internal {
         uint256 growthDelta = pool.feeGrowthPerWeightedUnit - p.feeGrowthEntry;
         if (growthDelta > 0 && p.weightedUnitsLast > 0) {
             p.pendingFees += ((growthDelta * p.weightedUnitsLast) / SCALE).toUint128();
         }
         p.feeGrowthEntry = pool.feeGrowthPerWeightedUnit;
+
+        // Tenure-bonus stream: slash proceeds accrue only to excess units.
+        uint256 bonusDelta = pool.bonusGrowthPerExcessUnit - p.bonusGrowthEntry;
+        if (bonusDelta > 0 && p.excessUnitsLast > 0) {
+            p.pendingFees += ((bonusDelta * p.excessUnitsLast) / SCALE).toUint128();
+        }
+        p.bonusGrowthEntry = pool.bonusGrowthPerExcessUnit;
     }
 
-    /// @dev Swap the position's old snapshot weight for its current-multiplier
-    ///      weight in the pool denominator.
+    /// @dev Swap the position's old snapshot weights for its current-multiplier
+    ///      weights in both pool denominators.
     function _refreshWeight(PoolState storage pool, Position storage p) internal {
         uint256 mult = TenureMath.multiplierBps(p.depositBlock, block.number, BOOST_PERIOD_BLOCKS);
         uint256 newUnits = TenureMath.weightedUnits(p.liquidity, mult);
+        uint256 newExcess = newUnits - p.liquidity; // mult >= 1.00x, so newUnits >= liquidity
         pool.weightedLiquidity = pool.weightedLiquidity - p.weightedUnitsLast + newUnits;
+        pool.excessLiquidity = pool.excessLiquidity - p.excessUnitsLast + newExcess;
         p.weightedUnitsLast = newUnits;
+        p.excessUnitsLast = newExcess;
+    }
+
+    /// @dev Fold away the recent bucket once it has fully matured: liquidity
+    ///      added more than BOOST_PERIOD_BLOCKS ago exits on the core clock.
+    function _matureRecentBucket(Position storage p) internal {
+        if (p.recentLiquidity > 0 && block.number - p.recentAddBlock >= BOOST_PERIOD_BLOCKS) {
+            p.recentLiquidity = 0;
+        }
     }
 
     /// @dev Emit LoyaltyMilestone when the position crosses 50% or 100% tenure.

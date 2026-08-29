@@ -1,8 +1,10 @@
 # LOYAL Spec
 
-Version 0.2. Locked before code. Any deviation must update this file first.
+Version 0.3. Locked before code. Any deviation must update this file first.
 
 Changes in 0.2: added sections 3.5 implementation notes and 3.6 (virtual fee custody). Per-position storage gains two implementation fields beyond the 3.1 table: `weightedUnitsLast` (snapshot weight in the pool denominator) and `lastMilestoneBps` (highest tenure milestone emitted).
+
+Changes in 0.3 (post-audit): position keys are pool-scoped (section 3.1). Exit slash uses a recent-liquidity bucket and tenure normalizes at the cliff before blending (section 3.4b), closing the JIT-merge slash bypass. Slash proceeds distribute through a tenure-gated bonus accumulator (section 3.4c), closing the JIT skim of the loyalty pool. Dynamic-fee pools accrue no virtual fees (section 3.6). Full exits emit `FeesSettled` making virtual payout-at-exit explicit. Storage gains `recentLiquidity`, `recentAddBlock`, `bonusGrowthEntry`, `excessUnitsLast` per position and `excessLiquidity`, `bonusGrowthPerExcessUnit` per pool.
 
 ## 1. Problem
 
@@ -24,7 +26,7 @@ Consequences observed in Uniswap v3 / v4 data:
 
 ### 3.1 Per-position state
 
-Every LP position, keyed by `keccak256(owner, tickLower, tickUpper, salt)`, tracks:
+Every LP position, keyed by `keccak256(poolId, owner, tickLower, tickUpper, salt)` (pool-scoped so identical tuples on two pools sharing the hook stay independent), tracks:
 
 | Field | Type | Meaning |
 |---|---|---|
@@ -71,7 +73,27 @@ Slash examples:
 - Exit at day 15: 1.00% slashed
 - Exit at day 30 or later: 0.00% slashed (free exit)
 
-Slashed liquidity is redirected into the pool's `loyaltyPool` bucket, which distributes to remaining positions on the next swap using the weighted accumulator.
+Slashed liquidity is redirected into the pool's `loyaltyPool` bucket, which distributes on the next swap through the tenure-gated bonus accumulator (section 3.4c).
+
+### 3.4b Recent-liquidity bucket (v0.3)
+
+Fees forgive, exits do not. The FEE multiplier uses the blended `depositBlock`. The EXIT SLASH uses a recent bucket:
+
+- Every add places its liquidity in the position's recent bucket and resets the bucket clock (`recentAddBlock`) to the current block. All liquidity added within the last `BOOST_PERIOD_BLOCKS` shares the newest add's slash schedule.
+- Once `BOOST_PERIOD_BLOCKS` pass without an add, the bucket matures and folds into the core.
+- On removal, the withdrawn amount draws from the recent bucket first (slash on the bucket clock), then from the matured core (slash on the blended clock, normally 0).
+
+Blending is normalized at the cliff: before averaging, tenure credit beyond `BOOST_PERIOD_BLOCKS` counts as exactly the cliff, so an over-mature position cannot spend banked tenure diluting fresh capital.
+
+Closed exploit: merging JIT capital into an over-mature position previously inherited a blended `depositBlock` still past the cliff, exiting slash-free at 3x. Now the JIT tranche always pays its own full schedule; the matured core still exits free.
+
+Accepted, quantified residual: a top-up inherits the blended FEE multiplier, so capital X added to mature capital M earns close to 3x on fees immediately. The boost is bounded by dilution (overall multiplier = 1 + 2·M/(M+X) at the cliff): to boost X you must already hold mature capital well above X, which is exactly the loyalty being rewarded. The slash side is not inheritable.
+
+### 3.4c Tenure-gated bonus accumulator (v0.3)
+
+Slash proceeds distribute only to tenured positions. The pool tracks `excessLiquidity` (the sum of each position's snapshot weight above its raw liquidity, i.e. the tenure bonus portion) and a second accumulator `bonusGrowthPerExcessUnit`. On each swap, the pending `loyaltyPool` folds into this bonus accumulator; positions accrue from it in proportion to their excess units.
+
+A fresh 1.00x position has zero excess units and receives nothing from slashes. If no position has tenure, the loyalty pool parks until someone does.
 
 ### 3.5 Rebalancing between ranges
 
@@ -95,6 +117,12 @@ Instead, `afterSwap` runs VIRTUAL fee accounting:
 Slash amounts are the same accounting units: the slash is recorded against the withdrawn liquidity and credited to `loyaltyPool`, but no liquidity is actually confiscated on-chain in the MVP.
 
 What the virtual ledger proves: the tenure-weighted distribution math, the slash-to-loyalty-pool flow, and every invariant in section 5. What it defers: actual settlement. Future work is to add `afterSwapReturnDelta` and skim the fee share into the hook, at which point `pendingFees` becomes claimable and the slash is withheld from the exit delta. The accounting layer does not change; only the custody layer does.
+
+Additional v0.3 notes:
+
+- Dynamic-fee pools: `key.fee` carries a flag, not a tier, on such pools. They accrue no virtual swap fees (the flag would otherwise inflate fees ~8389x). Slash and loyalty accounting still work.
+- Full exits emit `FeesSettled(positionKey, units)` before the slot clears: in virtual accounting, a full exit is the payout event for that position's accrued units. `pendingFeesOf` counts both the swap-fee stream and the tenure-bonus stream.
+- Snapshot staleness: a maturing position's 3x weight enters the denominators only when touched. `syncPosition` is permissionless; the frontend and any keeper can poke passive positions. Until poked, a mature position earns below 3x, which under-pays but never over-pays (solvency-safe direction).
 
 ## 4. Hook lifecycle
 
