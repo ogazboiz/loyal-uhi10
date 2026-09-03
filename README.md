@@ -5,6 +5,8 @@
 Live demo: **https://loyal-uhi10.vercel.app**
 
 > UHI10 Hookathon · Sustainable Liquidity track
+>
+> **Partner integrations: none.** LOYAL is built directly on Uniswap v4 core and the OpenZeppelin hooks library. No sponsor SDKs or partner protocols are integrated.
 
 ## The idea in four rules
 

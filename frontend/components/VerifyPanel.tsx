@@ -1,7 +1,7 @@
 "use client";
 
 import {useState} from "react";
-import {client, HOOK_ABI, LOYALTY_HOOK, EXPLORER} from "@/lib/contract";
+import {client, HOOK_ABI, LOYALTY_HOOK, EXPLORER, PM_ABI, POOL_MANAGER, DEMO_TOKEN0, DEMO_TOKEN1} from "@/lib/contract";
 
 /// One-click verification. Each check is a REAL RPC call made from the
 /// visitor's own browser to Unichain Sepolia — no terminal, no trust in
@@ -53,6 +53,31 @@ const CHECKS: Check[] = [
             });
             if (Number(v) !== 1_296_000) throw new Error(`got ${v}`);
             return `${Number(v).toLocaleString()} blocks = 30 days at 2s`;
+        },
+    },
+    {
+        id: "fees",
+        label: "The hook holds real collected fees",
+        detail: "PoolManager.balanceOf(hook, token)",
+        expect: "> 0",
+        run: async () => {
+            const [b0, b1] = await Promise.all([
+                client.readContract({
+                    address: POOL_MANAGER,
+                    abi: PM_ABI,
+                    functionName: "balanceOf",
+                    args: [LOYALTY_HOOK, BigInt(DEMO_TOKEN0)],
+                }),
+                client.readContract({
+                    address: POOL_MANAGER,
+                    abi: PM_ABI,
+                    functionName: "balanceOf",
+                    args: [LOYALTY_HOOK, BigInt(DEMO_TOKEN1)],
+                }),
+            ]);
+            const f = (v: bigint) => (Number(v) / 1e18).toFixed(4);
+            if (b0 === BigInt(0) && b1 === BigInt(0)) throw new Error("no fees yet");
+            return `${f(b0 as bigint)} SILVER + ${f(b1 as bigint)} GOLD, skimmed from real swaps`;
         },
     },
 ];
